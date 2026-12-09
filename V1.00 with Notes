@@ -1,0 +1,541 @@
+<#
+This Sample Code is provided for the purpose of illustration only and is not intended to be used
+in a production environment. THIS SAMPLE CODE AND ANY RELATED INFORMATION ARE PROVIDED "AS IS"
+WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND/OR FITNESS FOR A PARTICULAR PURPOSE. We grant You a nonexclusive,
+royalty-free right to use and modify the Sample Code and to reproduce and distribute the object code
+form of the Sample Code, provided that You agree: (i) to not use Our name, logo, or trademarks to
+market Your software product in which the Sample Code is embedded; (ii) to include a valid copyright
+notice on Your software product in which the Sample Code is embedded; and (iii) to indemnify, hold
+harmless, and defend Us and Our suppliers from and against any claims or lawsuits, including attorneys’
+fees, that arise or result from the use or distribution of the Sample Code.
+
+This sample script is not supported under any Microsoft standard support program or service.
+The sample script is provided AS IS without warranty of any kind. Microsoft further disclaims
+all implied warranties including, without limitation, any implied warranties of merchantability
+or of fitness for a particular purpose. The entire risk arising out of the use or performance of
+the sample scripts and documentation remains with you. In no event shall Microsoft, its authors,
+or anyone else involved in the creation, production, or delivery of the scripts be liable for any
+damages whatsoever (including, without limitation, damages for loss of business profits, business
+interruption, loss of business information, or other pecuniary loss) arising out of the use of or
+inability to use the sample scripts or documentation, even if Microsoft has been advised of the possibility of such damages.
+#>
+
+#AI commented Notes
+
+#Requires -Version 7.0
+<#
+.SYNOPSIS
+Performs a read-only Microsoft Entra audit of direct, active role assignments and reports possible
+role overlap or redundancy candidates.
+
+.DESCRIPTION
+The script retrieves Microsoft Entra role definitions and direct active user role assignments through
+Microsoft Graph. It compares exact allowedResourceActions only when assignments have the same directory
+and application scope.
+
+The analysis includes:
+- Pairwise overlap between assigned roles.
+- Per-role coverage by all other roles assigned to the same user at the same scope.
+- Combined-role coverage, where several assigned roles together contain every exact listed action of
+  another assigned role.
+- A one-row-per-user report containing assigned roles, possible redundancy candidates, covering roles,
+  partial-overlap pairs, role coverage, scopes, and validation status.
+
+The script is read-only. It does not create, update, remove, activate, or deactivate role assignments.
+A reported candidate is not proof that a role is safe to remove. Validate business need, effective
+access, assignment scope, conditions, wildcard behavior, group inheritance, and PIM state before making
+access changes.
+
+AUDIT OPTIONS
+0 - Disconnect and reconnect Microsoft Graph to change account or tenant.
+1 - Audit all user accounts, including enabled and disabled accounts.
+2 - Audit enabled user accounts only.
+3 - Audit one specified user principal name (UPN).
+
+OUTPUT
+The preferred output is one XLSX workbook with one worksheet named User Role Summary. If the optional
+ImportExcel module is unavailable, the script attempts to use locally installed Microsoft Excel through
+COM on Windows. If neither method is available, the script creates one CSV with the same one-row-per-user
+layout. The script never installs ImportExcel or other software.
+
+CURRENT SCOPE AND LIMITATIONS
+- Includes direct, active Microsoft Entra role assignments to users.
+- Excludes assignments inherited through role-assignable groups.
+- Excludes PIM eligible-only assignments and does not calculate activation state.
+- Compares exact allowedResourceActions strings; it does not semantically expand wildcard actions.
+- Does not calculate complete effective authorization or service-specific behavior.
+- Uses a greedy set-cover method to show a concise list of covering roles; this is not guaranteed to be
+  the mathematically smallest possible covering set.
+- Long cell values are capped to remain within the Excel 32,767-character cell limit.
+
+REQUIRED MODULES
+- Microsoft.Graph.Authentication
+- Microsoft.Graph.Users
+- Microsoft.Graph.Identity.Governance
+
+REQUIRED DELEGATED MICROSOFT GRAPH PERMISSIONS
+- User.Read.All
+- RoleManagement.Read.Directory
+
+.OUTPUTS
+Creates one XLSX or CSV report in the selected output directory. No Microsoft Entra objects are changed.
+
+.EXAMPLE
+.\Entra-UserRoleOverlap-PowerShell.ps1
+Runs the interactive menu and prompts for the output directory.
+
+.EXAMPLE
+.\Entra-UserRoleOverlap-PowerShell.ps1 -Mode UPN -UserPrincipalName 'admin@contoso.com'
+Audits one user and prompts for the output directory.
+
+.EXAMPLE
+.\Entra-UserRoleOverlap-PowerShell.ps1 -Mode Enabled -OutputDirectory 'C:\Temp\EntraRoleAudit'
+Audits enabled users and writes the report to the specified directory without prompting for a path.
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('Prompt','All','Enabled','UPN')][string]$Mode = 'Prompt',
+    [string]$UserPrincipalName,
+    [string]$OutputDirectory
+)
+$ErrorActionPreference = 'Stop'
+
+# Interactive mode supports reconnecting before selecting an audit.
+# Noninteractive -Mode options connect once automatically.
+foreach ($module in @('Microsoft.Graph.Authentication','Microsoft.Graph.Users','Microsoft.Graph.Identity.Governance')) {
+    if (-not (Get-Module -ListAvailable -Name $module)) {
+        throw "Missing $module. Install-Module $module -Scope CurrentUser"
+    }
+    Import-Module $module -ErrorAction Stop
+}
+# Optional Excel export, following the same pattern as the authentication audit.
+# No module installation or Microsoft Excel desktop requirement.
+$UseExcel = $false
+try {
+    if (Get-Module -ListAvailable -Name ImportExcel) {
+        Import-Module ImportExcel -ErrorAction Stop
+        $UseExcel = [bool](Get-Command Export-Excel -ErrorAction SilentlyContinue)
+    }
+} catch {
+    $UseExcel = $false
+    Write-Warning "ImportExcel could not be loaded: $($_.Exception.Message)"
+}
+if (-not $UseExcel) {
+    Write-Host 'ImportExcel unavailable. Will try installed Excel; otherwise export detailed CSV.' -ForegroundColor Yellow
+}
+function Connect-AuditGraph {
+    Connect-MgGraph -Scopes @('User.Read.All','RoleManagement.Read.Directory') -NoWelcome -ErrorAction Stop
+    $ctx = Get-MgContext
+    Write-Host "Connected: $($ctx.Account) | Tenant: $($ctx.TenantId)"
+}
+if ($Mode -eq 'Prompt') {
+    while ($true) {
+        Write-Host ''
+        Write-Host 'Microsoft Entra Role Overlap Audit'
+        Write-Host '0. Disconnect and reconnect Microsoft Graph (switch tenant/account)'
+        Write-Host '1. Full tenant (all user accounts, enabled and disabled)'
+        Write-Host '2. Enabled user accounts only'
+        Write-Host '3. Specific user principal name (UPN)'
+        $choice = (Read-Host 'Choose 0, 1, 2, or 3').Trim()
+        if ($choice -eq '0') {
+            Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null
+            Connect-AuditGraph
+            continue
+        }
+        if ($choice -in @('1','2','3')) {
+            $Mode = switch ($choice) { '1' {'All'} '2' {'Enabled'} '3' {'UPN'} }
+            break
+        }
+        Write-Warning 'Enter 0, 1, 2, or 3.'
+    }
+}
+if (-not (Get-MgContext)) { Connect-AuditGraph }
+if ($Mode -eq 'UPN' -and [string]::IsNullOrWhiteSpace($UserPrincipalName)) {
+    $UserPrincipalName = (Read-Host 'Enter user UPN').Trim()
+}
+if ($Mode -eq 'UPN' -and [string]::IsNullOrWhiteSpace($UserPrincipalName)) { throw 'UPN is required.' }
+
+# Select and validate the destination before retrieving tenant data.
+# -OutputDirectory bypasses the interactive prompt.
+$documents = [Environment]::GetFolderPath('MyDocuments')
+if ([string]::IsNullOrWhiteSpace($documents)) { $documents = (Get-Location).Path }
+$defaultFolder = Join-Path $documents 'EntraRoleOverlap'
+while ($true) {
+    if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+        Write-Host "Default export folder: $defaultFolder" -ForegroundColor Cyan
+        $enteredPath = Read-Host 'Enter export folder (press Enter for default)'
+        $OutputDirectory = if ([string]::IsNullOrWhiteSpace($enteredPath)) { $defaultFolder } else { $enteredPath.Trim().Trim('"') }
+    }
+    try {
+        $OutputDirectory = [System.IO.Path]::GetFullPath($OutputDirectory)
+        if (-not (Test-Path -LiteralPath $OutputDirectory -PathType Container)) {
+            $confirm = Read-Host "Folder does not exist: $OutputDirectory. Create it? [y/N]"
+            if ($confirm -notmatch '^(?i:y|yes)$') { $OutputDirectory = $null; continue }
+            New-Item -ItemType Directory -Path $OutputDirectory -Force -ErrorAction Stop | Out-Null
+        }
+        # Validate write permission without overwriting existing files.
+        $probe = Join-Path $OutputDirectory ([System.IO.Path]::GetRandomFileName())
+        try { [System.IO.File]::WriteAllText($probe, 'write test') }
+        finally { if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Force } }
+        break
+    } catch {
+        Write-Warning "Export folder is not usable: $($_.Exception.Message)"
+        $OutputDirectory = $null
+    }
+}
+Write-Host "Export destination selected: $OutputDirectory" -ForegroundColor Green
+
+# Users are the audit population. Other principal types (groups, service principals) are not audited.
+$properties = @('id','displayName','userPrincipalName','accountEnabled')
+switch ($Mode) {
+    'All' { $users = @(Get-MgUser -All -Property $properties) }
+    'Enabled' { $users = @(Get-MgUser -All -Filter 'accountEnabled eq true' -Property $properties) }
+    'UPN' { $users = @(Get-MgUser -UserId $UserPrincipalName -Property $properties) }
+}
+if ($users.Count -eq 0) { throw 'No users returned for the selected scope.' }
+
+# Retrieve role definitions once, and direct active assignments once.
+$definitions = @(Get-MgRoleManagementDirectoryRoleDefinition -All)
+$definitionById = @{}
+foreach ($d in $definitions) { $definitionById[[string]$d.Id] = $d }
+$allAssignments = @(Get-MgRoleManagementDirectoryRoleAssignment -All)
+$assignmentsByPrincipal = @{}
+foreach ($a in $allAssignments) {
+    $principal = [string]$a.PrincipalId
+    if (-not $assignmentsByPrincipal.ContainsKey($principal)) {
+        $assignmentsByPrincipal[$principal] = [System.Collections.Generic.List[object]]::new()
+    }
+    $assignmentsByPrincipal[$principal].Add($a)
+}
+
+# ANALYSIS: for each user, collect direct active role assignments, then compare the
+# exact listed actions of each assigned role (pairwise, per-role, and combined coverage).
+$assignmentRows = [System.Collections.Generic.List[object]]::new()
+$sharedRows = [System.Collections.Generic.List[object]]::new()
+$pairRows = [System.Collections.Generic.List[object]]::new()
+$summaryRows = [System.Collections.Generic.List[object]]::new()
+$combinedRows = [System.Collections.Generic.List[object]]::new()
+$roleCoverageRows = [System.Collections.Generic.List[object]]::new()
+$counter = 0
+foreach ($user in $users) {
+    $counter++
+    Write-Progress -Id 1 -Activity 'Analyzing role overlaps' -Status "User $counter of $($users.Count): $($user.UserPrincipalName)" -PercentComplete ([math]::Min(100, [math]::Floor(100*$counter/$users.Count)))
+    $direct = @()
+    if ($assignmentsByPrincipal.ContainsKey([string]$user.Id)) {
+        $direct = @($assignmentsByPrincipal[[string]$user.Id].ToArray())
+    }
+    $records = @(
+        foreach ($a in $direct) {
+            $d = $definitionById[[string]$a.RoleDefinitionId]
+            if (-not $d) {
+                Write-Warning "Skipping unknown role definition $($a.RoleDefinitionId) for $($user.UserPrincipalName)"
+                continue
+            }
+            $allowed = @($d.RolePermissions | ForEach-Object { $_.AllowedResourceActions } |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+            $excluded = @($d.RolePermissions | ForEach-Object { $_.ExcludedResourceActions } |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+            $conditions = @($d.RolePermissions | ForEach-Object { $_.Condition } |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+            [pscustomobject]@{
+                Id = [string]$a.Id; Role = [string]$d.DisplayName
+                RoleId = [string]$d.Id; DirectoryScope = [string]$a.DirectoryScopeId
+                AppScope = [string]$a.AppScopeId
+                ScopeKey = "$( [string]$a.DirectoryScopeId )|$( [string]$a.AppScopeId )"
+                Allowed = $allowed; Excluded = $excluded; Conditions = $conditions
+                ManualReview = ($excluded.Count -gt 0 -or $conditions.Count -gt 0 -or @($allowed | Where-Object { $_.Contains('*') }).Count -gt 0)
+            }
+        }
+    )
+    foreach ($r in $records) {
+        $assignmentRows.Add([pscustomobject]@{
+            UPN=$user.UserPrincipalName; AccountEnabled=$user.AccountEnabled
+            AssignmentId=$r.Id; Role=$r.Role; RoleId=$r.RoleId
+            DirectoryScope=$r.DirectoryScope; AppScope=$r.AppScope
+            AllowedActionCount=$r.Allowed.Count; ExcludedActions=($r.Excluded -join '; ')
+            Conditions=($r.Conditions -join '; '); ManualReview=$r.ManualReview
+        })
+    }
+    $actionRows = @(
+        foreach ($r in $records) {
+            foreach ($action in $r.Allowed) {
+                [pscustomobject]@{ ScopeKey=$r.ScopeKey; Action=$action; Role=$r.Role; Id=$r.Id; DirectoryScope=$r.DirectoryScope; AppScope=$r.AppScope }
+            }
+        }
+    )
+    $userShared = 0
+    foreach ($group in ($actionRows | Group-Object ScopeKey,Action)) {
+        $members = @($group.Group | Sort-Object Id -Unique)
+        if ($members.Count -lt 2) { continue }
+        $userShared++
+        $sharedRows.Add([pscustomobject]@{
+            UPN=$user.UserPrincipalName; DirectoryScope=$members[0].DirectoryScope
+            AppScope=$members[0].AppScope; PermissionAction=$members[0].Action
+            AssignmentCount=$members.Count; Roles=(($members | ForEach-Object Role) -join '; ')
+            AssignmentIds=(($members | ForEach-Object Id) -join '; ')
+        })
+    }
+    # Pairwise comparison: only roles assigned at the identical directory/app scope are
+    # compared. Partial overlap = both roles still grant unique actions.
+    $userPairs = 0
+    $candidates = [System.Collections.Generic.HashSet[string]]::new()
+    for ($i = 0; $i -lt $records.Count; $i++) {
+        for ($j = $i + 1; $j -lt $records.Count; $j++) {
+            $a = $records[$i]; $b = $records[$j]
+            if ($a.ScopeKey -ne $b.ScopeKey) { continue }
+            $shared = @($a.Allowed | Where-Object { $_ -in $b.Allowed })
+            if ($shared.Count -eq 0) { continue }
+            $aOnly = @($a.Allowed | Where-Object { $_ -notin $b.Allowed })
+            $bOnly = @($b.Allowed | Where-Object { $_ -notin $a.Allowed })
+            $finding = 'Partial overlap'
+            if ($aOnly.Count -eq 0 -and $bOnly.Count -eq 0) {
+                $finding = 'Identical exact action sets'; [void]$candidates.Add($a.Id); [void]$candidates.Add($b.Id)
+            } elseif ($aOnly.Count -eq 0) {
+                $finding = 'Role A action set covered by B'; [void]$candidates.Add($a.Id)
+            } elseif ($bOnly.Count -eq 0) {
+                $finding = 'Role B action set covered by A'; [void]$candidates.Add($b.Id)
+            }
+            $userPairs++
+            $pairRows.Add([pscustomobject]@{
+                UPN=$user.UserPrincipalName; RoleA=$a.Role; RoleB=$b.Role
+                AssignmentIdA=$a.Id; AssignmentIdB=$b.Id
+                DirectoryScope=$a.DirectoryScope; AppScope=$a.AppScope
+                SharedActionCount=$shared.Count; RoleAOnlyCount=$aOnly.Count; RoleBOnlyCount=$bOnly.Count
+                RoleACoveragePercent=if ($a.Allowed.Count) { [math]::Round(100*$shared.Count/$a.Allowed.Count,1) } else { 0 }
+                RoleBCoveragePercent=if ($b.Allowed.Count) { [math]::Round(100*$shared.Count/$b.Allowed.Count,1) } else { 0 }
+                Finding=$finding; ManualReview=($a.ManualReview -or $b.ManualReview)
+                ReviewReason=if ($aOnly.Count -eq 0 -or $bOnly.Count -eq 0) { 'Possible action-set redundancy; validate effective scope and role behavior' } else { 'Shared actions only; both roles also grant distinct actions' }
+                SharedActions=($shared -join '; ')
+            })
+        }
+    }
+    # Test whether each role's exact listed actions are covered by the UNION
+    # of other directly assigned roles at the same exact scope. This is a
+    # screening test, NOT an effective-permission or removal decision.
+    foreach ($target in $records) {
+        if ($target.Allowed.Count -eq 0) { continue }
+        $others = @($records | Where-Object {
+            $_.Id -ne $target.Id -and $_.ScopeKey -eq $target.ScopeKey
+        })
+        if ($others.Count -eq 0) { continue }
+        $covered = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($other in $others) {
+            foreach ($action in $other.Allowed) { [void]$covered.Add([string]$action) }
+        }
+        $missing = @($target.Allowed | Where-Object { -not $covered.Contains([string]$_) })
+        $matchedCount = $target.Allowed.Count - $missing.Count
+        $roleCoverageRows.Add([pscustomobject]@{
+            User=$user.UserPrincipalName
+            AssignedRole=$target.Role
+            ListedActions=$target.Allowed.Count
+            CoveredByOtherRoles=$matchedCount
+            UniqueActions=$missing.Count
+            CoveragePercent=[math]::Round(100*$matchedCount/$target.Allowed.Count,1)
+            Assessment=if ($missing.Count -eq 0) { 'Potentially covered - validate before removal' }
+                elseif ($matchedCount -gt 0) { 'Partial overlap - unique actions remain' }
+                else { 'No matching actions at identical scope' }
+            DirectoryScope=$target.DirectoryScope
+            AppScope=$target.AppScope
+            ManualReview=$target.ManualReview
+        })
+        if ($missing.Count -gt 0) { continue }
+        # Greedy set cover to identify a concise, concrete list of covering roles.
+        # It is not guaranteed to find the smallest possible covering set.
+        $remaining = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($action in $target.Allowed) { [void]$remaining.Add([string]$action) }
+        $selected = [System.Collections.Generic.List[object]]::new()
+        $pool = [System.Collections.Generic.List[object]]::new()
+        foreach ($other in $others) { $pool.Add($other) }
+        while ($remaining.Count -gt 0 -and $pool.Count -gt 0) {
+            $best = $null
+            $bestCount = 0
+            foreach ($other in $pool) {
+                $gain = @($other.Allowed | Where-Object { $remaining.Contains([string]$_) }).Count
+                if ($gain -gt $bestCount) { $best = $other; $bestCount = $gain }
+            }
+            if ($null -eq $best -or $bestCount -eq 0) { break }
+            $selected.Add($best)
+            foreach ($action in $best.Allowed) { [void]$remaining.Remove([string]$action) }
+            [void]$pool.Remove($best)
+        }
+        if ($remaining.Count -ne 0) { continue }
+        $allReview = $target.ManualReview
+        foreach ($item in $selected) { if ($item.ManualReview) { $allReview = $true } }
+        $combinedRows.Add([pscustomobject]@{
+            User = $user.UserPrincipalName
+            RoleToReview = $target.Role
+            CoveredByAssignedRoles = (($selected | ForEach-Object { $_.Role }) -join '; ')
+            CoveringRoleCount = $selected.Count
+            ListedActionCount = $target.Allowed.Count
+            DirectoryScope = $target.DirectoryScope
+            AppScope = $target.AppScope
+            Assessment = if ($selected.Count -eq 1) { 'Single-role exact action coverage' } else { 'Combined-role exact action coverage' }
+            AdditionalValidation = if ($allReview) { 'Wildcards or conditions: manual review required' } else { 'Validate effective authorization and business need' }
+        })
+    }
+    $summaryRows.Add([pscustomobject]@{
+        UPN=$user.UserPrincipalName; AccountEnabled=$user.AccountEnabled
+        DirectActiveAssignments=$records.Count; SharedActionScopeCombinations=$userShared
+        OverlappingRolePairs=$userPairs; PotentiallyCoveredAssignments=$candidates.Count
+    })
+}
+Write-Progress -Id 1 -Activity 'Analyzing role overlaps' -Completed
+# REPORT BUILD: one report file per run. XLSX (one 'User Role Summary' worksheet) when
+# Excel export is available; otherwise one CSV with the same one-row-per-user layout.
+$timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+$baseName = "Entra-RoleOverlap_${Mode}_$timestamp"
+
+# Excel cells hold at most 32,767 characters. Users with many roles (for example 50)
+# can produce very long pair lists, so long text columns are capped to keep the workbook valid.
+function Limit-CellText {
+    param([string]$Text, [int]$Max = 32000)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    if ($Text.Length -le $Max) { return $Text }
+    return $Text.Substring(0, $Max) + ' ... [truncated: exceeds Excel cell limit]'
+}
+
+# Produce one intuitive row per user. Role names and findings are consolidated
+# into readable columns instead of creating separate rows for every role or pair.
+$userSummary = @(
+    foreach ($summary in ($summaryRows | Where-Object { $_.DirectActiveAssignments -gt 0 } | Sort-Object UPN)) {
+        $upn = $summary.UPN
+        $userAssignments = @($assignmentRows | Where-Object UPN -eq $upn | Sort-Object Role)
+        $userCoverage = @($roleCoverageRows | Where-Object User -eq $upn | Sort-Object AssignedRole)
+        $userCombined = @($combinedRows | Where-Object User -eq $upn | Sort-Object RoleToReview)
+        $userPairs = @($pairRows | Where-Object UPN -eq $upn | Sort-Object RoleA,RoleB)
+
+        $assignedRoleNames = @($userAssignments | ForEach-Object Role | Sort-Object -Unique)
+        $candidateNames = @($userCombined | ForEach-Object RoleToReview | Sort-Object -Unique)
+
+        $coverageEvidence = @(
+            foreach ($candidate in $userCombined) {
+                "$($candidate.RoleToReview) <= $($candidate.CoveredByAssignedRoles) [$($candidate.Assessment)]"
+            }
+        )
+        $partialPairs = @(
+            foreach ($pair in ($userPairs | Where-Object Finding -eq 'Partial overlap')) {
+                "$($pair.RoleA) <> $($pair.RoleB) ($($pair.SharedActionCount) shared; $($pair.RoleAOnlyCount)/$($pair.RoleBOnlyCount) unique)"
+            }
+        )
+        $roleCoverage = @(
+            foreach ($role in $userCoverage) {
+                "$($role.AssignedRole): $($role.CoveragePercent)% covered, $($role.UniqueActions) unique"
+            }
+        )
+        $scopeSummary = @(
+            $userAssignments | ForEach-Object {
+                $dir = if ([string]::IsNullOrWhiteSpace($_.DirectoryScope)) { '/' } else { $_.DirectoryScope }
+                $app = if ([string]::IsNullOrWhiteSpace($_.AppScope)) { '' } else { $_.AppScope }
+                if ($app) { "$($_.Role) [$dir | $app]" } else { "$($_.Role) [$dir]" }
+            }
+        )
+
+        $redundantText = if ($candidateNames.Count) { $candidateNames -join '; ' } else { 'None identified by exact combined coverage' }
+        [pscustomobject]@{
+            User = $upn
+            AccountEnabled = $summary.AccountEnabled
+            AssignedRoleCount = $assignedRoleNames.Count
+            AssignedRoles = Limit-CellText ($assignedRoleNames -join '; ')
+            PotentiallyRedundantRoleCount = $candidateNames.Count
+            PotentiallyRedundantRoles = Limit-CellText $redundantText
+            CoveredByAssignedRoles = Limit-CellText ($coverageEvidence -join ' | ')
+            PartialOverlapPairCount = $partialPairs.Count
+            PartialOverlapPairs = Limit-CellText ($partialPairs -join ' | ')
+            RoleCoverageSummary = Limit-CellText ($roleCoverage -join ' | ')
+            AssignmentScopes = Limit-CellText ($scopeSummary -join ' | ')
+            ValidationStatus = if ($candidateNames.Count) { 'Manual validation required before any role removal' } else { 'No role fully covered by exact listed actions at identical scope' }
+        }
+    }
+)
+$tabs = @(
+    @{Name='User Role Summary';Data=$userSummary}
+)
+
+# ImportExcel is preferred. If unavailable, use installed Excel via COM on Windows.
+# Neither method installs software. If neither works, export the same layout as CSV.
+$excelApplication = $null
+if (-not $UseExcel -and $IsWindows) {
+    try {
+        $excelApplication = New-Object -ComObject Excel.Application -ErrorAction Stop
+        $excelApplication.Visible = $false
+        $excelApplication.DisplayAlerts = $false
+        Write-Host 'Using installed Microsoft Excel to generate the workbook.' -ForegroundColor Cyan
+    } catch {
+        $excelApplication = $null
+        Write-Warning 'Excel workbook creation unavailable; exporting the same one-row-per-user layout as CSV.'
+    }
+}
+if ($UseExcel) {
+    $outputPath = Join-Path $OutputDirectory "$baseName.xlsx"
+    $index = 0
+    foreach ($tab in $tabs) {
+        $index++
+        Write-Progress -Id 2 -Activity 'Exporting Excel report' `
+            -Status "Worksheet $index of $($tabs.Count): $($tab.Name)" `
+            -PercentComplete ([math]::Floor(100 * ($index - 1) / $tabs.Count))
+        $data = @($tab.Data)
+        if ($data.Count -eq 0) { $data = @([pscustomobject]@{Status='No matching records'}) }
+        $data | Export-Excel -Path $outputPath -WorksheetName $tab.Name `
+            -AutoSize -AutoFilter -FreezeTopRow -BoldTopRow -Append -ErrorAction Stop
+    }
+} elseif ($null -ne $excelApplication) {
+    $outputPath = Join-Path $OutputDirectory "$baseName.xlsx"
+    $book = $null
+    try {
+        $book = $excelApplication.Workbooks.Add()
+        $index = 0
+        foreach ($tab in $tabs) {
+            $index++
+            Write-Progress -Id 2 -Activity 'Exporting Excel report' `
+                -Status "Worksheet $index of $($tabs.Count): $($tab.Name)" `
+                -PercentComplete ([math]::Floor(100 * ($index - 1) / $tabs.Count))
+            if ($index -le $book.Worksheets.Count) { $sheet = $book.Worksheets.Item($index) }
+            else { $sheet = $book.Worksheets.Add([System.Type]::Missing, $book.Worksheets.Item($book.Worksheets.Count)) }
+            $sheet.Name = $tab.Name
+            $data = @($tab.Data)
+            if ($data.Count -eq 0) {
+                $sheet.Cells.Item(1,1).Value2 = 'Status'
+                $sheet.Cells.Item(2,1).Value2 = 'No matching records'
+            } else {
+                $names = @($data[0].PSObject.Properties.Name)
+                for ($c=0; $c -lt $names.Count; $c++) {
+                    $sheet.Cells.Item(1,$c+1).Value2 = $names[$c]
+                }
+                for ($r=0; $r -lt $data.Count; $r++) {
+                    for ($c=0; $c -lt $names.Count; $c++) {
+                        $v = $data[$r].($names[$c])
+                        if ($null -ne $v) { $sheet.Cells.Item($r+2,$c+1).Value2 = [string]$v }
+                    }
+                }
+            }
+            $used = $sheet.UsedRange
+            $used.Rows.Item(1).Font.Bold = $true
+            $used.Rows.Item(1).Interior.ColorIndex = 15
+            $used.EntireColumn.AutoFit() | Out-Null
+            $sheet.Range('A1').AutoFilter() | Out-Null
+            $sheet.Activate() | Out-Null
+            $excelApplication.ActiveWindow.SplitRow = 1
+            $excelApplication.ActiveWindow.FreezePanes = $true
+        }
+        $book.SaveAs($outputPath, 51)
+    } finally {
+        if ($null -ne $book) { $book.Close($false) | Out-Null; [void][Runtime.InteropServices.Marshal]::ReleaseComObject($book) }
+        $excelApplication.Quit() | Out-Null
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($excelApplication)
+    }
+ } else {
+    $outputPath = Join-Path $OutputDirectory "$baseName.csv"
+    Write-Progress -Id 2 -Activity 'Exporting user role summary' -Status 'Writing one row per user' -PercentComplete 50
+    if ($userSummary.Count -gt 0) {
+        $userSummary | Export-Csv -Path $outputPath -NoTypeInformation -Encoding utf8 -ErrorAction Stop
+    } else {
+        @([pscustomobject]@{Status='No direct active user role assignments found'}) |
+            Export-Csv -Path $outputPath -NoTypeInformation -Encoding utf8 -ErrorAction Stop
+    }
+}
+Write-Progress -Id 2 -Activity 'Exporting report' -Completed
+Write-Host "Audit mode: $Mode; users evaluated: $($users.Count)"
+Write-Host "Users reported: $($userSummary.Count); combined-coverage candidates: $($combinedRows.Count)"
+Write-Host "One report saved to: $outputPath" -ForegroundColor Green
+Write-Warning 'Exact permission-string comparison only. Findings are not proof of redundant effective access. Review scopes, wildcards, conditions and role behavior. Group-inherited and PIM eligible-only assignments are excluded.'
